@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- 诊断日志导出 -->
+    <cache-path name="logs" path="logs/" />
+    <!-- App 内下载的更新 APK -->
+    <cache-path name="updates" path="updates/" />
+</paths>
