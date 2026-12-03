@@ -66,6 +66,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material.icons.Icons
@@ -96,29 +97,49 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.Lifecycle
 import com.hondadash.app.ui.theme.HondaDashTheme
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private var projection by mutableStateOf<ProjectionService?>(null)
+    private var autoStartPending by mutableStateOf(false)
     private var bound = false
+    private var exitObserver: Job? = null
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
             val service = (binder as ProjectionService.LocalBinder).service
             projection = service
-            service.connectSavedWifi()
+            exitObserver?.cancel()
+            exitObserver = lifecycleScope.launch {
+                service.state.first { it.exitRequested }
+                finishAndRemoveTask()
+            }
+            if (!service.state.value.exitRequested) service.connectSavedWifi()
         }
 
         override fun onServiceDisconnected(name: ComponentName) {
+            exitObserver?.cancel()
             projection = null
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        autoStartPending = savedInstanceState == null &&
+            intent.action == Intent.ACTION_MAIN && intent.hasCategory(Intent.CATEGORY_LAUNCHER)
         enableEdgeToEdge()
         bound = bindService(Intent(this, ProjectionService::class.java), connection, Context.BIND_AUTO_CREATE)
         setContent { HondaDashTheme { Interface() } }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.action == Intent.ACTION_MAIN && intent.hasCategory(Intent.CATEGORY_LAUNCHER)) {
+            autoStartPending = true
+        }
     }
 
     override fun onDestroy() {
@@ -144,8 +165,39 @@ class MainActivity : ComponentActivity() {
 
         val service = projection
         val state = service?.state?.collectAsState()?.value ?: ProjectionState()
+        val lifecycleState by lifecycle.currentStateFlow.collectAsState()
         val idle = service != null && !state.carLifeRunning && !state.outputRunning && !state.connecting
         val landscapePreview = fullscreen && state.width > state.height
+        fun beginProjection() {
+            service?.let {
+                val directSamsungLaunch = openCarLife(it)
+                it.startCarLife(withInstrument = true, directSamsungLaunch = directSamsungLaunch)
+            }
+        }
+        val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+            beginProjection()
+        }
+        fun startProjection() {
+            val preferences = getPreferences(MODE_PRIVATE)
+            if (Build.VERSION.SDK_INT >= 33 &&
+                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
+                !preferences.getBoolean("asked_projection_notifications", false)
+            ) {
+                preferences.edit().putBoolean("asked_projection_notifications", true).apply()
+                notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+            } else {
+                beginProjection()
+            }
+        }
+        LaunchedEffect(service, lifecycleState, autoStartPending) {
+            if (service != null && lifecycleState == Lifecycle.State.RESUMED && autoStartPending) {
+                autoStartPending = false
+                val active = service.state.value
+                if (active.autoStartProjection && !active.carLifeRunning && !active.exitRequested) {
+                    startProjection()
+                }
+            }
+        }
 
         fun probePorts() {
             if (probing) return
@@ -264,7 +316,8 @@ class MainActivity : ComponentActivity() {
                         ) {
                             when (visible) {
                                 Page.HOME -> if (service == null) Waiting()
-                                else Home(service, state, fullscreen = { fullscreen = true }, openInstrument = { page = Page.INSTRUMENT })
+                                else Home(service, state, startProjection = ::startProjection,
+                                    fullscreen = { fullscreen = true }, openInstrument = { page = Page.INSTRUMENT })
                                 Page.INSTRUMENT -> if (service != null) Instrument(service, state)
                                 Page.SETTINGS -> Settings(
                                     state = state, idle = idle,
@@ -282,7 +335,16 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        detail?.let { shown ->
+        val exitSeconds = state.exitSeconds
+        if (exitSeconds != null && service != null) {
+            AlertDialog(
+                onDismissRequest = service::cancelAutoExit,
+                title = { Text("仪表 Wi-Fi 已断开") },
+                text = { Text("正在等待仪表恢复连接。若未恢复，${exitSeconds} 秒后停止投屏并退出。") },
+                confirmButton = { TextButton(onClick = service::cancelAutoExit) { Text("取消自动退出") } },
+                dismissButton = { TextButton(onClick = service::stopAndExit) { Text("立即退出") } },
+            )
+        } else detail?.let { shown ->
             AlertDialog(
                 onDismissRequest = { detail = null },
                 title = { Text(shown.title) },
@@ -440,6 +502,7 @@ class MainActivity : ComponentActivity() {
     private fun Home(
         service: ProjectionService,
         state: ProjectionState,
+        startProjection: () -> Unit,
         fullscreen: () -> Unit,
         openInstrument: () -> Unit,
     ) {
@@ -451,7 +514,8 @@ class MainActivity : ComponentActivity() {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text("车联画面", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        Text("车联画面", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(
                             if (state.source == "CarLife 未连接") CarLifeSource.describe(this@MainActivity) else state.source,
                             // 中英文混排的实际行高可能不同，预览上方始终使用固定的文字区域。
@@ -466,51 +530,61 @@ class MainActivity : ComponentActivity() {
                         Pill(if (state.outputRunning) "投送中" else "运行中", MaterialTheme.colorScheme.primary)
                     }
                 }
-                if (state.carLifeRunning) {
-                    BoxWithConstraints(Modifier.fillMaxWidth().background(UiColor(0xFF0B0D12))) {
-                        val ratio = state.width.toFloat() / state.height.coerceAtLeast(1)
-                        val width = androidx.compose.ui.unit.min(maxWidth, maxPreviewHeight * ratio)
-                        AndroidView(
-                            modifier = Modifier.align(Alignment.Center).width(width).aspectRatio(ratio),
-                            factory = { PreviewView(it, service) },
-                        )
-                    }
-                    TextButton(onClick = fullscreen, modifier = Modifier.align(Alignment.End).padding(end = 8.dp)) {
-                        Text("全屏操作")
-                    }
-                } else {
+                BoxWithConstraints(Modifier.fillMaxWidth()) {
+                    val previewWidth = maxWidth
+                    val previewHeight = androidx.compose.ui.unit.min(previewWidth * 0.75f, maxPreviewHeight)
                     Box(
-                        Modifier.fillMaxWidth().aspectRatio(16f / 9f).background(UiColor(0xFF0B0D12)),
+                        Modifier.fillMaxWidth().height(previewHeight).background(UiColor(0xFF0B0D12)),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Image(painterResource(R.drawable.brand_mark), null,
-                                Modifier.size(56.dp).clip(RoundedCornerShape(14.dp)))
-                            Text("点下方按钮开始", color = UiColor.White.copy(alpha = 0.45f),
-                                style = MaterialTheme.typography.bodySmall)
+                        if (state.carLifeRunning) {
+                            val ratio = state.width.toFloat() / state.height.coerceAtLeast(1)
+                            val width = androidx.compose.ui.unit.min(previewWidth, previewHeight * ratio)
+                            AndroidView(
+                                modifier = Modifier.width(width).aspectRatio(ratio),
+                                factory = { PreviewView(it, service) },
+                            )
+                        } else {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Image(painterResource(R.drawable.brand_mark), null,
+                                    Modifier.size(56.dp).clip(RoundedCornerShape(14.dp)))
+                                Text("点下方按钮开始", color = UiColor.White.copy(alpha = 0.45f),
+                                    style = MaterialTheme.typography.bodySmall)
+                            }
                         }
                     }
                 }
+                TextButton(onClick = fullscreen, enabled = state.carLifeRunning,
+                    modifier = Modifier.align(Alignment.End).padding(end = 8.dp)) {
+                    Text("全屏操作")
+                }
                 Button(
                     onClick = {
-                        if (state.carLifeRunning) service.stopCarLife()
-                        else {
-                            service.startCarLife(withInstrument = true)
-                            openCarLife(service)
-                        }
+                        if (state.carLifeRunning) service.stopAndExit() else startProjection()
                     },
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp).height(52.dp),
                     shape = RoundedCornerShape(16.dp),
+                    enabled = !state.stopping,
                 ) {
-                    Text(if (state.carLifeRunning) "停止投屏" else "启动投屏",
+                    Text(when {
+                        state.stopping -> "正在停止…"
+                        state.carLifeRunning -> "停止并退出"
+                        else -> "启动投屏"
+                    },
                         style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                 }
             }
         }
 
         Card {
-            Item("仪表", if (state.connected) "已连接" else if (state.connecting) "连接中…" else "未连接") { openInstrument() }
+            val instrumentStatus = when {
+                state.connected -> "已连接"
+                state.connecting -> "连接中…"
+                state.savedHotspot == null -> "设置热点"
+                else -> "未连接"
+            }
+            Item("仪表", instrumentStatus, onClick = openInstrument)
             if (state.connected) {
                 Separator()
                 Item(
@@ -686,7 +760,7 @@ class MainActivity : ComponentActivity() {
         }
 
         Text(
-            "先在系统 Wi-Fi 里加入仪表热点，再回来点连接；仪表上打开手机互联/投屏页面即可。",
+            "打开仪表的手机互联页面。保存热点后，从首页启动投屏即可自动连接。",
             Modifier.padding(horizontal = 4.dp),
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -708,6 +782,41 @@ class MainActivity : ComponentActivity() {
         onEnterCarLife: () -> Unit,
         onShow: (String, String, String?) -> Unit,
     ) {
+        val samsungDisconnectAvailable by CarLinkNotificationListener.connected.collectAsState()
+        var showNotificationAccess by remember { mutableStateOf(false) }
+        Section("连接")
+        Card {
+            Item("打开 App 自动投屏", enabled = service != null, trailing = {
+                Switch(
+                    checked = state.autoStartProjection,
+                    onCheckedChange = null,
+                    enabled = service != null,
+                )
+            }) { service?.setAutoStartProjection(!state.autoStartProjection) }
+            Separator()
+            Item("先断开三星车联", if (samsungDisconnectAvailable) "已授权" else "未授权") {
+                showNotificationAccess = true
+            }
+        }
+        if (showNotificationAccess) {
+            AlertDialog(
+                onDismissRequest = { showNotificationAccess = false },
+                title = { Text("先断开三星车联") },
+                text = { Text("开启通知访问后，停止投屏时会先触发三星车联通知中的「断开连接」。Android 会授予通知读取权限，本应用只查找三星车联的投屏通知，不保存通知内容。") },
+                confirmButton = {
+                    TextButton(onClick = {
+                        showNotificationAccess = false
+                        runCatching { startActivity(Intent(android.provider.Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }
+                            .onFailure {
+                                android.widget.Toast.makeText(this@MainActivity, "请在系统设置中搜索「通知访问」",
+                                    android.widget.Toast.LENGTH_LONG).show()
+                            }
+                    }) { Text("打开系统设置") }
+                },
+                dismissButton = { TextButton(onClick = { showNotificationAccess = false }) { Text("取消") } },
+            )
+        }
+
         Section("画面")
         Card {
             var expanded by remember { mutableStateOf(false) }
@@ -883,13 +992,17 @@ class MainActivity : ComponentActivity() {
      * 注意：会话协议按 OPPO Car+ 逆向，换成别家组件即使能打开，端口/握手也可能对不上，
      * 这种情况需要在日志里确认（会自动记录识别到的组件）。
      */
-    private fun openCarLife(service: ProjectionService) {
+    private fun openCarLife(service: ProjectionService): Boolean {
         val known = CarLifeSource.installed(this)
         val chosen = CarLifeSource.primary(this)
         service.record("车联组件：" + (known.joinToString("、") { it.title }.ifBlank { "未检测到" })
             + " · 本次使用：" + (chosen?.title ?: "无"))
         val opened = chosen?.let { CarLifeSource.launch(this, it) }
         if (chosen?.samsung == true) {
+            if (opened?.action == CarLifeSource.SAMSUNG_WIRELESS_ACTION) {
+                service.record("已直接启动三星 CarLife+ 无线连接")
+                return true
+            }
             val guidance = if (opened != null) "请选择「百度 CarLife+ → 无线连接」"
                 else "请手动打开三星车联，选择「百度 CarLife+ → 无线连接」"
             service.record(guidance)
@@ -900,6 +1013,7 @@ class MainActivity : ComponentActivity() {
         } else {
             service.record("已打开车联界面：" + opened.component?.flattenToShortString())
         }
+        return false
     }
 }
 

@@ -39,6 +39,7 @@ internal data class ProjectionState(
     val connected: Boolean = false,
     val connecting: Boolean = false,
     val savedHotspot: String? = null,
+    val autoStartProjection: Boolean = false,
     val carLifeRunning: Boolean = false,
     /** CarLife 画面（协商结果）。 */
     val width: Int = 480,
@@ -47,6 +48,9 @@ internal data class ProjectionState(
     val dashWidth: Int = 480,
     val dashHeight: Int = 624,
     val outputRunning: Boolean = false,
+    val exitSeconds: Int? = null,
+    val stopping: Boolean = false,
+    val exitRequested: Boolean = false,
     val testPattern: Boolean = false,
     val fps: Int = 20,
     val learned: String = "",
@@ -75,8 +79,14 @@ class ProjectionService : Service() {
     private var route: Route? = null
     private val connectivity by lazy { getSystemService(ConnectivityManager::class.java) }
     private var localWifiCallback: ConnectivityManager.NetworkCallback? = null
+    private var systemWifiCallback: ConnectivityManager.NetworkCallback? = null
     private val wifiStore by lazy { InstrumentWifiStore(this) }
     private var savedWifi: InstrumentWifiStore.Hotspot? = null
+    private var wifiAttempt = 0
+    private val wifiRetry = Runnable {
+        mutableState.update { it.copy(connecting = false) }
+        attemptSavedWifi()
+    }
     private var source: CarLifeSession? = null
     private var output: InstrumentOutput? = null
     private var foreground = false
@@ -84,6 +94,13 @@ class ProjectionService : Service() {
         getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "$packageName:projection")
     }
     private var autoOutput = false
+    private var projectedRoute: Route? = null
+    private var exitDeadline = 0L
+    private val exitTick = Runnable { updateExitCountdown() }
+    private val stopTimeout = Runnable {
+        record("等待三星车联断开超时，结束本地投屏")
+        completeExit()
+    }
     private val settings by lazy { getSharedPreferences("projection", MODE_PRIVATE) }
 
     override fun onCreate() {
@@ -94,6 +111,7 @@ class ProjectionService : Service() {
         mutableState.update {
             it.copy(
                 savedHotspot = savedWifi?.ssid,
+                autoStartProjection = settings.getBoolean("auto_start_projection", false),
                 fps = settings.getInt("fps", 20).takeIf { fps -> fps in listOf(20, 25, 30) } ?: 20,
                 // 预览框和向 CarLife 申请的画布都用仪表的纵横比（本田常见 3:4 竖屏）
                 width = HondaProfile.profile.width(),
@@ -115,9 +133,12 @@ class ProjectionService : Service() {
     override fun onBind(intent: Intent): IBinder = LocalBinder()
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == STOP) {
-            stopOutput()
-            stopCarLife()
+        when (intent?.action) {
+            STOP -> stopAndExit()
+            CANCEL_EXIT -> {
+                cancelAutoExit()
+                if (!foreground) stopSelf(startId)
+            }
         }
         return START_NOT_STICKY
     }
@@ -133,7 +154,10 @@ class ProjectionService : Service() {
         record(WifiRoute.describe(this))
         mutableState.update { it.copy(connecting = true, connection = "正在读取当前 Wi-Fi…") }
         runCatching { WifiRoute.current(this) }
-            .onSuccess { applyRoute(it, "当前 Wi-Fi") }
+            .onSuccess {
+                applyRoute(it, "当前 Wi-Fi")
+                watchSystemWifi(it)
+            }
             .onFailure { reportWifiFailure(it.message ?: "无法使用当前 Wi-Fi") }
     }
 
@@ -142,14 +166,23 @@ class ProjectionService : Service() {
     }
 
     internal fun connectSavedWifi() {
+        if (state.value.connecting || route != null) return
+        wifiAttempt = 0
+        attemptSavedWifi()
+    }
+
+    private fun attemptSavedWifi() {
         val hotspot = savedWifi ?: return
         if (Build.VERSION.SDK_INT < 29 || state.value.connecting || route != null) return
+        if (state.value.exitRequested) return
+        stopWatchingSystemWifi()
         val permission = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.NEARBY_WIFI_DEVICES
             else Manifest.permission.ACCESS_FINE_LOCATION
         if (checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED) {
             reportWifiFailure("请在「仪表」页重新授权热点连接")
             return
         }
+        wifiAttempt++
         connectLocalWifi(hotspot, saveOnConnect = false)
     }
 
@@ -176,15 +209,13 @@ class ProjectionService : Service() {
 
             override fun onUnavailable() {
                 if (localWifiCallback !== this) return
-                closeLocalWifi()
-                reportWifiFailure("仪表热点连接未完成 · 请核对热点名和密码")
+                localWifiFailed("仪表热点连接未完成 · 请确认仪表热点已打开", retry = !saveOnConnect)
             }
 
             override fun onLost(network: Network) {
                 if (localWifiCallback !== this) return
-                disconnect()
-                reportWifiFailure("仪表热点已断开")
-                if (autoOutput && source != null) prepareInstrument()
+                if (route == null) localWifiFailed("获取仪表网络地址前热点已断开", retry = !saveOnConnect)
+                else onWifiLost(network)
             }
         }
         localWifiCallback = callback
@@ -197,14 +228,41 @@ class ProjectionService : Service() {
                 .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 .setNetworkSpecifier(specifier)
                 .build()
-            connectivity.requestNetwork(request, callback, main, 30_000)
+            val timeout = when {
+                saveOnConnect -> 30_000
+                exitDeadline != 0L -> 4_000
+                else -> 12_000
+            }
+            connectivity.requestNetwork(request, callback, main, timeout)
+            main.postDelayed({
+                if (localWifiCallback === callback && route == null) {
+                    localWifiFailed("等待仪表热点分配网络地址超时", retry = !saveOnConnect)
+                }
+            }, timeout.toLong())
         }.onFailure { error ->
             closeLocalWifi()
             reportWifiFailure("仪表热点连接请求失败 · ${error.javaClass.simpleName}")
         }
     }
 
+    private fun localWifiFailed(message: String, retry: Boolean) {
+        closeLocalWifi()
+        val delay = wifiAttempt * 1_000L
+        if (retry && wifiAttempt < 3 && !state.value.exitRequested &&
+            (exitDeadline == 0L || SystemClock.elapsedRealtime() + delay < exitDeadline)
+        ) {
+            val next = wifiAttempt + 1
+            val status = "仪表热点连接未完成 · 即将第 $next 次尝试（共 3 次）"
+            record("$message；$status")
+            mutableState.update { it.copy(connecting = true, connection = status) }
+            main.postDelayed(wifiRetry, delay)
+        } else {
+            reportWifiFailure(message)
+        }
+    }
+
     private fun applyRoute(next: Route, mode: String) {
+        clearExitCountdown()
         val changed = next != route
         if (changed) {
             stopOutput()
@@ -216,6 +274,7 @@ class ProjectionService : Service() {
             it.copy(connected = true, connecting = false, connection = "已连接 ${next.name()}（$mode）")
         }
         if (changed) tryStartAutoOutput()
+        releaseForegroundIfIdle()
     }
 
     private fun reportWifiFailure(message: String) {
@@ -229,16 +288,66 @@ class ProjectionService : Service() {
         runCatching { connectivity.unregisterNetworkCallback(callback) }
     }
 
+    private fun watchSystemWifi(target: Route) {
+        stopWatchingSystemWifi()
+        val network = target.network() ?: return
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onLost(lost: Network) {
+                if (systemWifiCallback === this && lost == network) onWifiLost(lost)
+            }
+        }
+        val request = NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build()
+        runCatching { connectivity.registerNetworkCallback(request, callback, main) }
+            .onSuccess {
+                systemWifiCallback = callback
+                if (connectivity.getLinkProperties(network) == null) onWifiLost(network)
+            }
+            .onFailure { record("无法监听系统 Wi-Fi 断开 · ${it.javaClass.simpleName}") }
+    }
+
+    private fun stopWatchingSystemWifi() {
+        val callback = systemWifiCallback ?: return
+        systemWifiCallback = null
+        runCatching { connectivity.unregisterNetworkCallback(callback) }
+    }
+
+    private fun onWifiLost(network: Network) {
+        val lost = route ?: return
+        if (lost.network() != network) return
+        if (lost == projectedRoute) {
+            exitDeadline = SystemClock.elapsedRealtime() + EXIT_DELAY_MS
+            record("仪表热点已断开，10 秒后自动停止投屏并退出")
+            updateExitCountdown()
+        }
+        releaseInstrumentRoute()
+        reportWifiFailure("仪表热点已断开")
+        if (autoOutput && source != null) connectSavedWifi()
+    }
+
     internal fun disconnect() {
-        stopOutput()
-        closeLocalWifi()
-        route = null
-        mutableState.update { it.copy(connected = false, connecting = false, connection = "仪表未连接", output = "投屏已停止") }
+        clearExitCountdown()
+        autoOutput = false
+        releaseInstrumentRoute()
         record("已断开仪表路由")
         releaseForegroundIfIdle()
     }
 
+    private fun releaseInstrumentRoute() {
+        main.removeCallbacks(wifiRetry)
+        projectedRoute = null
+        route = null
+        stopOutput()
+        closeLocalWifi()
+        stopWatchingSystemWifi()
+        mutableState.update { it.copy(connected = false, connecting = false, connection = "仪表未连接", output = "投屏已停止") }
+    }
+
     // ------------------------------------------------------------ 设置
+
+    internal fun setAutoStartProjection(enabled: Boolean) {
+        settings.edit().putBoolean("auto_start_projection", enabled).apply()
+        mutableState.update { it.copy(autoStartProjection = enabled) }
+    }
 
     private fun learnedLabel(): String =
         LearnedSizes.lookup(this)?.let {
@@ -343,7 +452,7 @@ class ProjectionService : Service() {
 
     // ------------------------------------------------------------ CarLife
 
-    internal fun startCarLife(withInstrument: Boolean = false) {
+    internal fun startCarLife(withInstrument: Boolean = false, directSamsungLaunch: Boolean = false) {
         if (source != null) return
         val samsung = CarLifeSource.primary(this)?.samsung == true
         if (state.value.testPattern) stopOutput()
@@ -366,9 +475,16 @@ class ProjectionService : Service() {
         source = session
         autoOutput = withInstrument
         session.attach(previewSurface)
-        val waiting = if (samsung) "等待三星车联 → 百度 CarLife+ → 无线连接" else "等待本机 CarLife 连接"
+        val waiting = if (samsung) "等待三星 CarLife+ 建立无线连接" else "等待本机 CarLife 连接"
         mutableState.update { it.copy(carLifeRunning = true, source = waiting) }
-        receiver.execute { session.input.connect(45_000) }
+        if (directSamsungLaunch) {
+            // 三星打开无线连接时会重置本机端口，避免连到上一轮尚未关闭的套接字。
+            main.postDelayed({
+                if (source === session) receiver.execute { session.input.connect(45_000) }
+            }, 1_000)
+        } else {
+            receiver.execute { session.input.connect(45_000) }
+        }
         if (autoOutput) prepareInstrument()
         main.postDelayed({
             if (source === session && !session.hasPicture) {
@@ -399,11 +515,7 @@ class ProjectionService : Service() {
     }
 
     private fun tryStartAutoOutput() {
-        if (autoOutput && source?.hasPicture == true) startOutput(false)
-    }
-
-    internal fun stopCarLife() {
-        source?.let { finishSource(it, "CarLife 已停止") }
+        if (autoOutput && source?.hasPicture == true && !state.value.stopping) startOutput("car")
     }
 
     private fun finishSource(session: CarLifeSession, message: String) {
@@ -417,6 +529,10 @@ class ProjectionService : Service() {
         session.close()
         mutableState.update { it.copy(carLifeRunning = false, source = message) }
         record(message)
+        if (state.value.stopping) {
+            completeExit()
+            return
+        }
         releaseForegroundIfIdle()
     }
 
@@ -424,7 +540,10 @@ class ProjectionService : Service() {
 
     internal fun startCalibration() = startOutput("calibration")
 
-    internal fun startOutput(testPattern: Boolean) = startOutput(if (testPattern) "test" else "car")
+    internal fun startOutput(testPattern: Boolean) {
+        if (!testPattern && route != null && source != null && output == null) autoOutput = true
+        startOutput(if (testPattern) "test" else "car")
+    }
 
     private fun startOutput(mode: String) {
         val testPattern = mode != "car"
@@ -457,6 +576,8 @@ class ProjectionService : Service() {
             calibration = calibration,
             onLearned = { width, height, huid, name ->
                 main.post {
+                    // PXC 首帧发送成功后才会上报学习尺寸。
+                    if (!testPattern && output === session && route == target) projectedRoute = target
                     LearnedSizes.remember(this, huid, name, width, height)
                     mutableState.update {
                         it.copy(learned = learnedLabel(), dashWidth = width, dashHeight = height)
@@ -492,6 +613,7 @@ class ProjectionService : Service() {
     }
 
     internal fun pauseOutput() {
+        projectedRoute = null
         autoOutput = false
         stopOutput()
     }
@@ -541,23 +663,97 @@ class ProjectionService : Service() {
     private fun keepRunning() {
         if (foreground) return
         startService(Intent(this, ProjectionService::class.java))
-        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
-        val stop = PendingIntent.getService(this, 0, Intent(this, ProjectionService::class.java).setAction(STOP), PendingIntent.FLAG_IMMUTABLE)
-        val notification = Notification.Builder(this, CHANNEL)
-            .setSmallIcon(android.R.drawable.ic_menu_slideshow)
-            .setContentTitle(Brand.NAME)
-            .setContentText(Brand.TAGLINE + " · 会话运行中")
-            .setContentIntent(open)
-            .setOngoing(true)
-            .addAction(Notification.Action.Builder(null, "停止", stop).build())
-            .build()
-        startForeground(1, notification)
+        startForeground(NOTIFICATION_ID, projectionNotification())
         projectionWakeLock.acquire()
         foreground = true
     }
 
+    private fun projectionNotification(seconds: Int? = null): Notification {
+        val openIntent = Intent(this, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        val open = PendingIntent.getActivity(this, 0, openIntent, PendingIntent.FLAG_IMMUTABLE)
+        val stop = PendingIntent.getService(this, 0, Intent(this, ProjectionService::class.java).setAction(STOP), PendingIntent.FLAG_IMMUTABLE)
+        val builder = Notification.Builder(this, CHANNEL)
+            .setSmallIcon(android.R.drawable.ic_menu_slideshow)
+            .setContentTitle(Brand.NAME)
+            .setContentText(if (seconds == null) Brand.TAGLINE + " · 会话运行中" else "仪表 Wi-Fi 已断开，${seconds} 秒后退出")
+            .setContentIntent(open)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+        if (seconds != null) {
+            val cancel = PendingIntent.getService(this, 0,
+                Intent(this, ProjectionService::class.java).setAction(CANCEL_EXIT), PendingIntent.FLAG_IMMUTABLE)
+            builder.addAction(Notification.Action.Builder(null, "取消自动退出", cancel).build())
+        }
+        return builder.addAction(Notification.Action.Builder(null, "停止并退出", stop).build()).build()
+    }
+
+    private fun updateExitCountdown() {
+        val remaining = exitDeadline - SystemClock.elapsedRealtime()
+        if (remaining <= 0) {
+            stopAndExit()
+            return
+        }
+        val seconds = ((remaining + 999) / 1000).toInt()
+        mutableState.update { it.copy(exitSeconds = seconds) }
+        getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, projectionNotification(seconds))
+        main.postDelayed(exitTick, remaining - (seconds - 1) * 1000L)
+    }
+
+    private fun clearExitCountdown() {
+        if (exitDeadline == 0L) return
+        exitDeadline = 0L
+        main.removeCallbacks(exitTick)
+        mutableState.update { it.copy(exitSeconds = null) }
+        val notifications = getSystemService(NotificationManager::class.java)
+        if (foreground && !state.value.exitRequested) {
+            notifications.notify(NOTIFICATION_ID, projectionNotification())
+        } else {
+            notifications.cancel(NOTIFICATION_ID)
+        }
+    }
+
+    internal fun cancelAutoExit() {
+        if (exitDeadline == 0L) return
+        clearExitCountdown()
+        record("已取消本次自动退出")
+        releaseForegroundIfIdle()
+    }
+
+    internal fun stopAndExit() {
+        if (state.value.exitRequested || state.value.stopping) return
+        val session = source
+        if (session?.samsung == true && session.hasPicture && CarLinkNotificationListener.requestDisconnect(
+            onDisconnected = {
+                if (state.value.stopping) {
+                    record("三星车联连接通知已移除")
+                    completeExit()
+                }
+            },
+            log = ::record,
+        )) {
+            autoOutput = false
+            projectedRoute = null
+            clearExitCountdown()
+            mutableState.update { it.copy(stopping = true, source = "正在断开三星车联…") }
+            record("已请求三星车联主动断开")
+            main.postDelayed(stopTimeout, 2_000)
+        } else {
+            completeExit()
+        }
+    }
+
+    private fun completeExit() {
+        main.removeCallbacks(stopTimeout)
+        CarLinkNotificationListener.clearPendingDisconnect()
+        mutableState.update { it.copy(exitRequested = true, stopping = false) }
+        disconnect()
+        source?.let { finishSource(it, "CarLife 已停止") }
+        stopSelf()
+    }
+
     private fun releaseForegroundIfIdle() {
-        if (source == null && output == null && foreground) {
+        if (source == null && output == null && exitDeadline == 0L && !state.value.stopping && foreground) {
             foreground = false
             if (projectionWakeLock.isHeld) projectionWakeLock.release()
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -566,7 +762,10 @@ class ProjectionService : Service() {
     }
 
     override fun onDestroy() {
+        CarLinkNotificationListener.clearPendingDisconnect()
+        clearExitCountdown()
         closeLocalWifi()
+        stopWatchingSystemWifi()
         if (foreground && projectionWakeLock.isHeld) projectionWakeLock.release()
         output?.stop()
         output = null
@@ -581,7 +780,7 @@ class ProjectionService : Service() {
 
     // ------------------------------------------------------------ 本机 CarLife 会话
 
-    private inner class CarLifeSession(canvasWidth: Int, canvasHeight: Int, fps: Int, samsung: Boolean) :
+    private inner class CarLifeSession(canvasWidth: Int, canvasHeight: Int, fps: Int, val samsung: Boolean) :
         CarLifeLink.Callback, H264Decoder.Listener {
         val input: CarLifeInput = if (samsung) {
             SamsungCarLifeInput(this, canvasWidth, canvasHeight, fps, ::onActualSize)
@@ -660,7 +859,9 @@ class ProjectionService : Service() {
             }
         }
 
-        override fun onClosed(reason: String) = dispatch { finishSource(this, reason) }
+        override fun onClosed(reason: String) = dispatch {
+            finishSource(this, if (state.value.stopping) "三星车联已结束连接" else reason)
+        }
         override fun onDecoderReady(width: Int, height: Int) = Unit
         override fun onDecoderError(message: String) = dispatch {
             stopOutput("仪表转码失败 · " + message)
@@ -747,6 +948,9 @@ class ProjectionService : Service() {
 
     companion object {
         private const val CHANNEL = "projection"
+        private const val NOTIFICATION_ID = 1
+        private const val EXIT_DELAY_MS = 10_000L
         private const val STOP = "com.hondadash.app.STOP_PROJECTION"
+        private const val CANCEL_EXIT = "com.hondadash.app.CANCEL_AUTO_EXIT"
     }
 }

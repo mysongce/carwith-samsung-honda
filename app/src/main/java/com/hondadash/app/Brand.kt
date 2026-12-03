@@ -10,7 +10,7 @@ internal object Brand {
     const val LOG_TAG = "HondaDash"
 
     /** 本 fork 自己的仓库（自更新、关于页、版本记录都读这里）。 */
-    const val GITHUB_SLUG = "mysongce/SamsungHondaDash"
+    const val GITHUB_SLUG = "mysongce/carwith-samsung-honda"
     const val REPO = "https://github.com/" + GITHUB_SLUG
     const val API = "https://api.github.com/repos/" + GITHUB_SLUG + "/releases"
 
