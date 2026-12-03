@@ -211,29 +211,6 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        fun enterCarLife() {
-            service?.record("开始尝试进入 CarLife（端口 " + ports + "）")
-            lifecycleScope.launch {
-                val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    val component = CarLifeSource.primary(this@MainActivity) ?: run {
-                        service?.record("未检测到车联组件，无法枚举 Activity")
-                        return@withContext null
-                    }
-                    if (component.samsung) return@withContext null
-                    CarLifeProbe.enterCarLife(
-                        this@MainActivity,
-                        component.packageName,
-                        log = { line -> service?.record(line) },
-                    )
-                }
-                val open = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { CarLifeProbe.open() }
-                ports = "${open.size}/${CarLifeProbe.PORTS.size}"
-                service?.record(
-                    if (result == null) "尝试结束：没有入口让 7 个端口全部打开（" + ports + "）"
-                    else "尝试结束：可用入口 " + result.className + "（" + ports + "）",
-                )
-            }
-        }
         LaunchedEffect(page) {
             if (page == Page.SETTINGS && ports == "—") probePorts()
         }
@@ -323,7 +300,7 @@ class MainActivity : ComponentActivity() {
                                     state = state, idle = idle,
                                     service = service, onLogs = { page = Page.LOGS }, onAbout = { page = Page.ABOUT },
                                     ports = ports, probing = probing,
-                                    onProbePorts = { probePorts() }, onEnterCarLife = { enterCarLife() },
+                                    onProbePorts = { probePorts() },
                                     onShow = { title, message, url -> detail = Detail(title, message, url = url) },
                                 )
                                 Page.LOGS -> Unit
@@ -779,7 +756,6 @@ class MainActivity : ComponentActivity() {
         ports: String,
         probing: Boolean,
         onProbePorts: () -> Unit,
-        onEnterCarLife: () -> Unit,
         onShow: (String, String, String?) -> Unit,
     ) {
         val samsungDisconnectAvailable by CarLinkNotificationListener.connected.collectAsState()
@@ -868,12 +844,6 @@ class MainActivity : ComponentActivity() {
             Separator()
             Item("CarLife 端口", if (probing) "探测中…" else ports, enabled = !probing) { onProbePorts() }
             Separator()
-            Item("尝试进入 CarLife", "OPPO / 独立版", enabled = service != null &&
-                CarLifeSource.primary(this@MainActivity)?.samsung != true) { onEnterCarLife() }
-            Separator()
-            Item("探测 CarLife 画布", "OPPO / 独立版", enabled = service != null &&
-                CarLifeSource.primary(this@MainActivity)?.samsung != true) { service?.probeCanvas() }
-            Separator()
             Item("车联生态", CarLinkEcosystem.usable(this@MainActivity).joinToString("、") { it.title }.ifBlank { "未检测到" }) {
                 onShow("车联生态", CarLinkEcosystem.report(this@MainActivity), null)
             }
@@ -883,7 +853,7 @@ class MainActivity : ComponentActivity() {
         Card {
             Item("版本", BuildConfig.VERSION_NAME) { onAbout() }
             Separator()
-            Item("上游 HondaDash", "GitHub") { open(Brand.REPO) }
+            Item("项目主页", "GitHub") { open(Brand.REPO) }
             Separator()
             Item("抖音", Brand.DOUYIN_NAME) { openDouyin() }
         }
@@ -946,17 +916,15 @@ class MainActivity : ComponentActivity() {
         Card {
             Item("抖音", Brand.DOUYIN_NAME) { openDouyin() }
             Separator()
-            Item("上游项目", "CarWithin") { open(Brand.UPSTREAM) }
+            Item("项目主页", "GitHub") { open(Brand.REPO) }
             Separator()
-            Item("三星 CarLife+ 输入", "CarPToCarL-Samsung") {
-                open("https://github.com/HUSTer2013/CarPToCarL-Samsung")
-            }
+            Item("版本下载", "Releases") { open(Brand.REPO + "/releases") }
             Separator()
             Item("第三方许可", null) {
                 val text = runCatching {
                     assets.open("licenses/CarNine-NOTICE.txt").bufferedReader().use { it.readText() }
                 }.getOrDefault("许可文件缺失")
-                show("第三方许可", text, "https://github.com/xiaolu5hao/CarNine-Ninebot/blob/main/LICENSE")
+                show("第三方许可", text, Brand.REPO + "/blob/main/THIRD_PARTY_NOTICES.md")
             }
         }
         Text("Copyright © 2026 HondaDash · AGPL-3.0", Modifier.padding(horizontal = 4.dp),
