@@ -10,6 +10,8 @@ Samsung HondaDash is an Android app that relays Samsung CarLife+ video to compat
 2. Start projection from the home screen. The app tries to start Samsung CarLink's wireless connection directly. If Samsung CarLink settings opens, select Baidu CarLife+ and wireless connection. The app sends the picture once the cluster and CarLife+ video are ready.
 3. Enable automatic projection under Settings → Connection if you want projection to start when opening the app from the launcher. This option is off by default. The preview keeps a fixed height and fits the video at its original aspect ratio. Use full-screen mode for a larger touch interface.
 
+With automatic projection enabled, opening the app from a system-supported lock-screen shortcut also attempts to start Samsung CarLife+. The app shows a status message while locked and restores the phone preview after unlocking.
+
 ## Reconnection and exit
 
 - The app makes up to three attempts to connect to a saved instrument hotspot. After video has been sent to the cluster, losing its Wi-Fi starts a 10-second exit countdown. Reconnecting cancels the countdown and the app attempts to resume projection. You can also cancel the countdown from the app or its projection notification.

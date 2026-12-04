@@ -43,18 +43,24 @@ internal object CarLifeSource {
     fun describe(context: Context): String =
         primary(context)?.title ?: "未检测到可用的车联 App"
 
+    fun launchSamsungWireless(context: Context): Intent? {
+        // 该入口的过滤器没有 CATEGORY_DEFAULT，需要指定 Activity。
+        val intent = Intent(SAMSUNG_WIRELESS_ACTION).setClassName(SAMSUNG_PACKAGE, SAMSUNG_WIRELESS_ACTIVITY)
+        return startSamsungActivity(context, intent)
+    }
+
+    private fun startSamsungActivity(context: Context, intent: Intent): Intent? {
+        val activity = context.packageManager.resolveActivity(intent, 0)?.activityInfo
+        if (activity?.packageName != SAMSUNG_PACKAGE || !activity.exported || !activity.enabled) return null
+        return if (runCatching { context.startActivity(intent) }.isSuccess) intent else null
+    }
+
     fun launch(context: Context, component: Component): Intent? {
         if (component.samsung) {
-            // 该入口的过滤器没有 CATEGORY_DEFAULT，需要指定 Activity。
-            val wireless = Intent(SAMSUNG_WIRELESS_ACTION).setClassName(SAMSUNG_PACKAGE, SAMSUNG_WIRELESS_ACTIVITY)
+            launchSamsungWireless(context)?.let { return it }
             val settings = Intent(Intent.ACTION_VIEW, Uri.parse("carlink://com.samsung.carlink/setting"))
                 .setPackage(SAMSUNG_PACKAGE)
-            for (intent in listOf(wireless, settings)) {
-                val activity = context.packageManager.resolveActivity(intent, 0)?.activityInfo
-                if (activity?.packageName == SAMSUNG_PACKAGE && activity.exported && activity.enabled &&
-                    runCatching { context.startActivity(intent) }.isSuccess
-                ) return intent
-            }
+            startSamsungActivity(context, settings)?.let { return it }
         }
         val direct = component.activity?.let {
             Intent().setComponent(android.content.ComponentName(component.packageName, it))

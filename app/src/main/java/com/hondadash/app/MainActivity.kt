@@ -1,6 +1,7 @@
 package com.hondadash.app
 
 import android.Manifest
+import android.app.KeyguardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -11,8 +12,10 @@ import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.view.MotionEvent
+import android.view.ViewConfiguration
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -100,12 +103,17 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.Lifecycle
 import com.hondadash.app.ui.theme.HondaDashTheme
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private var projection by mutableStateOf<ProjectionService?>(null)
     private var autoStartPending by mutableStateOf(false)
+    private var lockedLaunch by mutableStateOf(false)
+    private var lockScreenMessage by mutableStateOf("正在启动仪表投屏…")
+    private var lockScreenTimeout: Job? = null
+    private val keyguard by lazy { getSystemService(KeyguardManager::class.java) }
     private var bound = false
     private var exitObserver: Job? = null
     private val connection = object : ServiceConnection {
@@ -130,6 +138,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         autoStartPending = savedInstanceState == null &&
             intent.action == Intent.ACTION_MAIN && intent.hasCategory(Intent.CATEGORY_LAUNCHER)
+        if (autoStartPending) prepareLockedLaunch()
         enableEdgeToEdge()
         bound = bindService(Intent(this, ProjectionService::class.java), connection, Context.BIND_AUTO_CREATE)
         setContent { HondaDashTheme { Interface() } }
@@ -139,6 +148,45 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         if (intent.action == Intent.ACTION_MAIN && intent.hasCategory(Intent.CATEGORY_LAUNCHER)) {
             autoStartPending = true
+            prepareLockedLaunch()
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        clearLockScreenIfUnlocked()
+    }
+
+    private fun prepareLockedLaunch() {
+        if (!keyguard.isKeyguardLocked ||
+            !getSharedPreferences(PROJECTION_PREFERENCES, MODE_PRIVATE).getBoolean(AUTO_START_PROJECTION, false)
+        ) return
+
+        lockedLaunch = true
+        lockScreenMessage = "正在启动仪表投屏…"
+        allowLockScreenWindow(true)
+        lockScreenTimeout?.cancel()
+        lockScreenTimeout = lifecycleScope.launch {
+            delay(10_000)
+            allowLockScreenWindow(false)
+        }
+    }
+
+    private fun clearLockScreenIfUnlocked() {
+        if (!lockedLaunch || keyguard.isKeyguardLocked) return
+        allowLockScreenWindow(false)
+        lockScreenTimeout?.cancel()
+        lockedLaunch = false
+    }
+
+    @Suppress("DEPRECATION")
+    private fun allowLockScreenWindow(enabled: Boolean) {
+        if (Build.VERSION.SDK_INT >= 27) {
+            setShowWhenLocked(enabled)
+            setTurnScreenOn(enabled)
+        } else {
+            val flags = WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+            if (enabled) window.addFlags(flags) else window.clearFlags(flags)
         }
     }
 
@@ -166,6 +214,15 @@ class MainActivity : ComponentActivity() {
         val service = projection
         val state = service?.state?.collectAsState()?.value ?: ProjectionState()
         val lifecycleState by lifecycle.currentStateFlow.collectAsState()
+        LaunchedEffect(lockedLaunch, lifecycleState) {
+            if (lifecycleState == Lifecycle.State.RESUMED) {
+                // 解锁时 Activity 可能先恢复，随后 Keyguard 才更新状态。
+                while (lockedLaunch) {
+                    clearLockScreenIfUnlocked()
+                    if (lockedLaunch) delay(250)
+                }
+            }
+        }
         val idle = service != null && !state.carLifeRunning && !state.outputRunning && !state.connecting
         val landscapePreview = fullscreen && state.width > state.height
         fun beginProjection() {
@@ -189,14 +246,33 @@ class MainActivity : ComponentActivity() {
                 beginProjection()
             }
         }
-        LaunchedEffect(service, lifecycleState, autoStartPending) {
+        LaunchedEffect(service, lifecycleState, autoStartPending, lockedLaunch) {
             if (service != null && lifecycleState == Lifecycle.State.RESUMED && autoStartPending) {
-                autoStartPending = false
                 val active = service.state.value
-                if (active.autoStartProjection && !active.carLifeRunning && !active.exitRequested) {
+                if (!active.autoStartProjection || active.carLifeRunning || active.exitRequested) {
+                    autoStartPending = false
+                } else if (lockedLaunch) {
+                    if (CarLifeSource.launchSamsungWireless(this@MainActivity) != null) {
+                        autoStartPending = false
+                        service.record("锁屏启动 · 已调用三星 CarLife+ 无线连接")
+                        service.startCarLife(withInstrument = true, directSamsungLaunch = true)
+                    } else {
+                        lockScreenMessage = "请解锁手机以继续投屏"
+                    }
+                } else {
+                    autoStartPending = false
                     startProjection()
                 }
             }
+        }
+
+        if (lockedLaunch) {
+            Surface(Modifier.fillMaxSize()) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text(lockScreenMessage, style = MaterialTheme.typography.titleMedium)
+                }
+            }
+            return
         }
 
         fun probePorts() {
@@ -987,10 +1063,16 @@ class MainActivity : ComponentActivity() {
 
 private class PreviewView(context: Context, private val service: ProjectionService) :
     SurfaceView(context), SurfaceHolder.Callback {
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
     private var surface: android.view.Surface? = null
-    private var dragging = false
+    private var trackingTouch = false
+    private var sentDown = false
+    private var pastTouchSlop = false
+    private var downX = 0f
+    private var downY = 0f
     private var lastX = 0f
     private var lastY = 0f
+    private val forwardHeldTouch = Runnable { forwardDown() }
 
     init {
         holder.addCallback(this)
@@ -1013,17 +1095,36 @@ private class PreviewView(context: Context, private val service: ProjectionServi
     override fun onTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                dragging = send(event, MotionEvent.ACTION_DOWN)
-                if (dragging) parent.requestDisallowInterceptTouchEvent(true)
-                return dragging
+                downX = event.x
+                downY = event.y
+                pastTouchSlop = false
+                sentDown = false
+                trackingTouch = true
+                parent.requestDisallowInterceptTouchEvent(true)
+                // 三星车联对紧邻的 DOWN/UP 更稳定。轻点等松手再一起发，长按仍会提前发出 DOWN。
+                postDelayed(forwardHeldTouch, ViewConfiguration.getTapTimeout().toLong() * 2)
+                return true
             }
-            MotionEvent.ACTION_MOVE -> if (dragging) send(event, MotionEvent.ACTION_MOVE)
+            MotionEvent.ACTION_MOVE -> {
+                if (!trackingTouch) return false
+                val dx = event.x - downX
+                val dy = event.y - downY
+                if (pastTouchSlop || dx * dx + dy * dy > touchSlop * touchSlop) {
+                    pastTouchSlop = true
+                    if (forwardDown()) send(MotionEvent.ACTION_MOVE, event.x, event.y)
+                }
+            }
             MotionEvent.ACTION_UP -> {
-                if (!dragging) return false
-                send(event, MotionEvent.ACTION_UP)
-                dragging = false
-                parent.requestDisallowInterceptTouchEvent(false)
-                performClick()
+                if (!trackingTouch) return false
+                if (forwardDown()) {
+                    if (pastTouchSlop) {
+                        send(MotionEvent.ACTION_UP, event.x, event.y)
+                    } else {
+                        service.touch(MotionEvent.ACTION_UP, lastX, lastY)
+                        performClick()
+                    }
+                }
+                finishTouch()
                 return true
             }
             MotionEvent.ACTION_CANCEL -> {
@@ -1031,23 +1132,37 @@ private class PreviewView(context: Context, private val service: ProjectionServi
                 return true
             }
         }
-        return dragging
+        return trackingTouch
     }
 
     override fun performClick(): Boolean = super.performClick()
 
-    private fun send(event: MotionEvent, action: Int): Boolean {
+    private fun forwardDown(): Boolean {
+        if (trackingTouch && !sentDown) {
+            removeCallbacks(forwardHeldTouch)
+            sentDown = send(MotionEvent.ACTION_DOWN, downX, downY)
+        }
+        return sentDown
+    }
+
+    private fun send(action: Int, x: Float, y: Float): Boolean {
         if (width <= 0 || height <= 0) return false
-        lastX = (event.x / width).coerceIn(0f, 1f)
-        lastY = (event.y / height).coerceIn(0f, 1f)
+        lastX = (x / width).coerceIn(0f, 1f)
+        lastY = (y / height).coerceIn(0f, 1f)
         return service.touch(action, lastX, lastY)
     }
 
     private fun cancelTouch() {
-        if (dragging) {
-            service.touch(MotionEvent.ACTION_UP, lastX, lastY)
-            parent?.requestDisallowInterceptTouchEvent(false)
-            dragging = false
+        if (trackingTouch) {
+            if (sentDown) service.touch(MotionEvent.ACTION_UP, lastX, lastY)
+            finishTouch()
         }
+    }
+
+    private fun finishTouch() {
+        removeCallbacks(forwardHeldTouch)
+        trackingTouch = false
+        sentDown = false
+        parent?.requestDisallowInterceptTouchEvent(false)
     }
 }

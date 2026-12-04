@@ -31,6 +31,8 @@ import kotlinx.coroutines.flow.update
 import java.util.concurrent.Executors
 
 internal const val VISIBLE_LOG_LIMIT = 300
+internal const val PROJECTION_PREFERENCES = "projection"
+internal const val AUTO_START_PROJECTION = "auto_start_projection"
 
 internal data class ProjectionState(
     val source: String = "CarLife 未连接",
@@ -101,7 +103,7 @@ class ProjectionService : Service() {
         record("等待三星车联断开超时，结束本地投屏")
         completeExit()
     }
-    private val settings by lazy { getSharedPreferences("projection", MODE_PRIVATE) }
+    private val settings by lazy { getSharedPreferences(PROJECTION_PREFERENCES, MODE_PRIVATE) }
 
     override fun onCreate() {
         super.onCreate()
@@ -111,7 +113,7 @@ class ProjectionService : Service() {
         mutableState.update {
             it.copy(
                 savedHotspot = savedWifi?.ssid,
-                autoStartProjection = settings.getBoolean("auto_start_projection", false),
+                autoStartProjection = settings.getBoolean(AUTO_START_PROJECTION, false),
                 fps = settings.getInt("fps", 20).takeIf { fps -> fps in listOf(20, 25, 30) } ?: 20,
                 // 预览框和向 CarLife 申请的画布都用仪表的纵横比（本田常见 3:4 竖屏）
                 width = HondaProfile.profile.width(),
@@ -345,7 +347,7 @@ class ProjectionService : Service() {
     // ------------------------------------------------------------ 设置
 
     internal fun setAutoStartProjection(enabled: Boolean) {
-        settings.edit().putBoolean("auto_start_projection", enabled).apply()
+        settings.edit().putBoolean(AUTO_START_PROJECTION, enabled).apply()
         mutableState.update { it.copy(autoStartProjection = enabled) }
     }
 
